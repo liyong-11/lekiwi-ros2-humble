@@ -10,8 +10,8 @@ def generate_launch_description():
     config = LaunchConfiguration("config")
     host = ExecuteProcess(
         cmd=[
-            "/home/xiao/Lekiwi/.venvs/lekiwi/bin/python",
-            "/home/xiao/Lekiwi/ros2_ws/runtime/start_host.py",
+            "/home/liyong/miniconda3/envs/lekiwi_act/bin/python",
+            "/home/liyong/Projects/lekiwi-ros2-humble/ros2_ws/runtime/start_host.py",
             "--config",
             config,
         ],
@@ -27,7 +27,7 @@ def generate_launch_description():
     )
     return LaunchDescription(
         [
-            DeclareLaunchArgument("config", default_value="/home/xiao/Lekiwi/ros2_ws/config/runtime.json"),
+            DeclareLaunchArgument("config", default_value="/home/liyong/Projects/lekiwi-ros2-humble/ros2_ws/config/runtime.json"),
             host,
             bridge,
             RegisterEventHandler(OnProcessExit(target_action=host, on_exit=[EmitEvent(event=Shutdown())])),

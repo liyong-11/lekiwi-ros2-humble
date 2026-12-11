@@ -21,3 +21,6 @@ outputs/
 .env
 .env.*
 .DS_Store
+# MuJoCo auto-generated log and local backup files
+MUJOCO_LOG.TXT
+*.bak

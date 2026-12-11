@@ -48,21 +48,27 @@ class LeKiwi(Robot):
         super().__init__(config)
         self.config = config
         norm_mode_body = MotorNormMode.DEGREES if config.use_degrees else MotorNormMode.RANGE_M100_100
+        motors = {
+            # arm
+            "arm_shoulder_pan": Motor(1, "sts3215", norm_mode_body),
+            "arm_shoulder_lift": Motor(2, "sts3215", norm_mode_body),
+            "arm_elbow_flex": Motor(3, "sts3215", norm_mode_body),
+            "arm_wrist_flex": Motor(4, "sts3215", norm_mode_body),
+            "arm_wrist_roll": Motor(5, "sts3215", norm_mode_body),
+            "arm_gripper": Motor(6, "sts3215", MotorNormMode.RANGE_0_100),
+        }
+        if getattr(config, "use_base", True):
+            motors.update(
+                {
+                    # base
+                    "base_left_wheel": Motor(7, "sts3215", MotorNormMode.RANGE_M100_100),
+                    "base_back_wheel": Motor(8, "sts3215", MotorNormMode.RANGE_M100_100),
+                    "base_right_wheel": Motor(9, "sts3215", MotorNormMode.RANGE_M100_100),
+                }
+            )
         self.bus = SerialMotorsBus(
             port=self.config.port,
-            motors={
-                # arm
-                "arm_shoulder_pan": Motor(1, "sts3215", norm_mode_body),
-                "arm_shoulder_lift": Motor(2, "sts3215", norm_mode_body),
-                "arm_elbow_flex": Motor(3, "sts3215", norm_mode_body),
-                "arm_wrist_flex": Motor(4, "sts3215", norm_mode_body),
-                "arm_wrist_roll": Motor(5, "sts3215", norm_mode_body),
-                "arm_gripper": Motor(6, "sts3215", MotorNormMode.RANGE_0_100),
-                # base
-                "base_left_wheel": Motor(7, "sts3215", MotorNormMode.RANGE_M100_100),
-                "base_back_wheel": Motor(8, "sts3215", MotorNormMode.RANGE_M100_100),
-                "base_right_wheel": Motor(9, "sts3215", MotorNormMode.RANGE_M100_100),
-            },
+            motors=motors,
             calibration=self.calibration,
         )
         self.arm_motors = [motor for motor in self.bus.motors if motor.startswith("arm")]
@@ -119,8 +125,11 @@ class LeKiwi(Robot):
             )
             self.calibrate()
 
-        for cam in self.cameras.values():
-            cam.connect()
+        # Skip cameras when called purely for calibration (connect(calibrate=False)):
+        # calibration only needs the motor bus, and cameras may not be installed yet.
+        if calibrate:
+            for cam in self.cameras.values():
+                cam.connect()
 
         self.configure()
         logger.info(f"{self} connected.")
@@ -167,7 +176,8 @@ class LeKiwi(Robot):
             self.bus.write("I_Coefficient", name, 0)
             self.bus.write("D_Coefficient", name, 32)
 
-        self.bus.set_operating_mode("velocity", self.base_motors)
+        if self.base_motors:
+            self.bus.set_operating_mode("velocity", self.base_motors)
 
         self.bus.enable_torque()
 
@@ -310,15 +320,17 @@ class LeKiwi(Robot):
         arm_pos = self.bus.sync_read(
             "Present_Position", self.arm_motors, num_retry=self.config.num_read_retries
         )
-        base_wheel_vel = self.bus.sync_read(
-            "Present_Velocity", self.base_motors, num_retry=self.config.num_read_retries
-        )
-
-        base_vel = self._wheel_raw_to_body(
-            base_wheel_vel["base_left_wheel"],
-            base_wheel_vel["base_back_wheel"],
-            base_wheel_vel["base_right_wheel"],
-        )
+        if self.base_motors:
+            base_wheel_vel = self.bus.sync_read(
+                "Present_Velocity", self.base_motors, num_retry=self.config.num_read_retries
+            )
+            base_vel = self._wheel_raw_to_body(
+                base_wheel_vel["base_left_wheel"],
+                base_wheel_vel["base_back_wheel"],
+                base_wheel_vel["base_right_wheel"],
+            )
+        else:
+            base_vel = {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
 
         arm_state = {f"{k}.pos": v for k, v in arm_pos.items()}
 
@@ -354,9 +366,11 @@ class LeKiwi(Robot):
         arm_goal_pos = {k: v for k, v in action.items() if k.endswith(".pos")}
         base_goal_vel = {k: v for k, v in action.items() if k.endswith(".vel")}
 
-        base_wheel_goal_vel = self._body_to_wheel_raw(
-            base_goal_vel["x.vel"], base_goal_vel["y.vel"], base_goal_vel["theta.vel"]
-        )
+        base_wheel_goal_vel = {}
+        if self.base_motors:
+            base_wheel_goal_vel = self._body_to_wheel_raw(
+                base_goal_vel["x.vel"], base_goal_vel["y.vel"], base_goal_vel["theta.vel"]
+            )
 
         # Cap goal position when too far away from present position.
         # /!\ Slower fps expected due to reading from the follower.
@@ -374,11 +388,14 @@ class LeKiwi(Robot):
         # Send goal position to the actuators
         arm_goal_pos_raw = {k.replace(".pos", ""): v for k, v in arm_goal_pos.items()}
         self.bus.sync_write("Goal_Position", arm_goal_pos_raw)
-        self.bus.sync_write("Goal_Velocity", base_wheel_goal_vel)
+        if self.base_motors:
+            self.bus.sync_write("Goal_Velocity", base_wheel_goal_vel)
 
         return {**arm_goal_pos, **base_goal_vel}
 
     def stop_base(self):
+        if not self.base_motors:
+            return
         self.bus.sync_write("Goal_Velocity", dict.fromkeys(self.base_motors, 0), num_retry=5)
         logger.info("Base motors stopped")
 

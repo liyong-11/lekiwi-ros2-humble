@@ -24,11 +24,11 @@ from ..config import RobotConfig
 def lekiwi_cameras_config() -> dict[str, CameraConfig]:
     return {
         "front": OpenCVCameraConfig(
-            index_or_path=Path("/dev/video0"),
+            index_or_path=Path("/dev/video4"),
             fps=30,
             width=640,
             height=480,
-            fourcc="MJPG",
+            fourcc="YUYV",
             rotation=Cv2Rotation.ROTATE_180,
         ),
         "wrist": OpenCVCameraConfig(
@@ -36,7 +36,7 @@ def lekiwi_cameras_config() -> dict[str, CameraConfig]:
             fps=30,
             width=480,
             height=640,
-            fourcc="MJPG",
+            fourcc="YUYV",
             rotation=Cv2Rotation.ROTATE_90,
         ),
     }
@@ -58,6 +58,10 @@ class LeKiwiConfig(RobotConfig):
 
     # Set to `True` for backward compatibility with previous policies/dataset
     use_degrees: bool = True
+
+    # Set to `False` when the mobile base (3 wheel motors, IDs 7/8/9) is absent or unpowered,
+    # e.g. for arm-only pick-place tasks. The arm's 6 motors are still connected and driven.
+    use_base: bool = True
 
     # Number of extra attempts when a `sync_read` of the motors fails. Feetech buses can occasionally
     # return a corrupted status packet ("Incorrect status packet!"), especially when several joints move

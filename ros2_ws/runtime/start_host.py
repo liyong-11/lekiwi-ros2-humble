@@ -31,8 +31,9 @@ def main():
             fps=cfg["fps"],
             width=640 if name == "front" else 480,
             height=480 if name == "front" else 640,
-            fourcc="MJPG",
+            fourcc="YUYV",
             rotation=rotations[cfg[name + "_rotation"]],
+            warmup_s=3,
         )
         for name in ("front", "wrist")
     }
@@ -42,6 +43,7 @@ def main():
         cameras=cameras,
         use_degrees=True,
         max_relative_target=cfg["max_relative_target_degrees"],
+        use_base=cfg.get("use_base", True),
     )
     if not LeKiwi(robot_config).calibration:
         raise SystemExit(

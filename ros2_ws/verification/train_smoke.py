@@ -51,7 +51,7 @@ def run(args, name):
     log = work / "output" / (name + ".log")
     with log.open("w") as stream:
         result = subprocess.run(
-            args, cwd="/home/xiao/Lekiwi/lerobot-lekiwi-act", env=env, stdout=stream, stderr=subprocess.STDOUT
+            args, cwd="/home/liyong/Projects/lekiwi-ros2-humble/lerobot-lekiwi-act", env=env, stdout=stream, stderr=subprocess.STDOUT
         )
     print(f"{name} exit={result.returncode} log={log}", flush=True)
     print("\n".join(log.read_text().splitlines()[-15:]), flush=True)
