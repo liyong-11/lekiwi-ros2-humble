@@ -32,9 +32,9 @@ def test_twist_units_limits_and_fresh_observation_required():
     action = c.action(10.1)
     assert action["theta.vel"] == pytest.approx(90.0)
     assert action["x.vel"] == 0.1
-    assert action["arm_gripper.pos"] == 60.0
+    assert set(action) == {"x.vel", "y.vel", "theta.vel"}
     assert c.action(10.4)["x.vel"] == 0.0
-    assert c.action(10.6) is None
+    assert c.action(10.6) == {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
     with pytest.raises(ValueError):
         c.twist(float("nan"), 0.0, 0.0, 11.0)
 

@@ -1,34 +1,32 @@
 #!/usr/bin/env python3
-"""用 rustypot 便捷方法正确 ping 真机 ID 1~9，判断夹爪(ID 6)是否在线/异常。
+"""逐个读取真机舵机 ID 1–9 的位置、扭矩和锁状态。"""
 
-用法：
-    conda activate lekiwi_act
-    python diag_gripper_ping.py
-"""
+from hardware_tools import load_config, preview_tool, tool_parser
 
-import rustypot
 
-port = '/dev/serial/by-id/usb-1a86_USB_Single_Serial_5C93151033-if00'
-_, definition = rustypot.find_model("sts3215")
+def main():
+    args = tool_parser(__doc__).parse_args()
+    cfg = load_config(args.config)
+    if preview_tool(args, cfg, "robot"):
+        return
 
-defs = {i: definition for i in range(1, 10)}
-bus = rustypot.Bus(port, 1_000_000, 0.1, defs)
+    import rustypot
 
-print("逐个读真机 ID 1~9（夹爪是 ID 6）：")
-for i in range(1, 10):
+    _, definition = rustypot.find_model("sts3215")
+    bus = rustypot.Bus(cfg["robot_port"], 1_000_000, 0.1, dict.fromkeys(range(1, 10), definition))
     try:
-        pos = bus.read_present_position(i)
-        torque = bus.read_torque_enable(i)
-        lock = bus.read_lock(i)
-        print(f"  ID={i}: pos={pos}  torque_enable={torque}  lock={lock}")
-    except Exception as e:
-        print(f"  ID={i}: ❌ 无响应 ({type(e).__name__}: {e})")
+        for motor_id in range(1, 10):
+            try:
+                position = bus.read_present_position(motor_id)
+                torque = bus.read_torque_enable(motor_id)
+                lock = bus.read_lock(motor_id)
+                print(f"ID={motor_id} position={position} torque={torque} lock={lock}")
+            except Exception as error:
+                print(f"ID={motor_id} 无响应 ({error})")
+    finally:
+        bus.close()
+    print("夹爪 ID 为 6，轮子 ID 为 7–9。")
 
-print()
-print("对比：ID 1~5 是手臂关节，ID 6 是夹爪，ID 7~9 是轮子。")
-print("如果 ID 6 的 pos/torque 和其他 ID 明显不同，或夹爪 lock=1（锁住），就是夹爪的问题。")
 
-try:
-    bus.close()
-except Exception:
-    pass
+if __name__ == "__main__":
+    main()

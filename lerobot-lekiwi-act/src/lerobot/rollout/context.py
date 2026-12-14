@@ -221,6 +221,8 @@ class HardwareContext:
     robot_wrapper: ThreadSafeRobot
     teleop: Teleoperator | None
     initial_position: dict[str, float] | None = None
+    # Explicitly continuous position coordinates measured in degrees.
+    circular_position_keys: frozenset[str] = frozenset()
 
 
 @dataclass

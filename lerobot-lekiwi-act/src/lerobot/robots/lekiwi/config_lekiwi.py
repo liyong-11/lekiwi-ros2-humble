@@ -69,6 +69,11 @@ class LeKiwiConfig(RobotConfig):
     # failure, so the steady-state read cost is unchanged.
     num_read_retries: int = 2
 
+    # Optional continuous wrist control, still commanded by a position in degrees.
+    arm_velocity_joints: list[str] = field(default_factory=list)
+    arm_velocity_kp: float = 5.0
+    arm_velocity_max_deg_s: float = 80.0
+
 
 @dataclass
 class LeKiwiHostConfig:
@@ -83,7 +88,9 @@ class LeKiwiHostConfig:
     watchdog_timeout_ms: int = 500
 
     # If robot jitters decrease the frequency and monitor cpu load with `top` in cmd
-    max_loop_freq_hz: int = 30
+    max_loop_freq_hz: int = 60
+    observation_hz: float = 30.0
+    observation_timeout_s: float = 0.5
 
 
 @RobotConfig.register_subclass("lekiwi_client")
@@ -104,8 +111,8 @@ class LeKiwiClientConfig(RobotConfig):
             "rotate_left": "z",
             "rotate_right": "x",
             # Speed control
-            "speed_up": "r",
-            "speed_down": "f",
+            "speed_up": "+",
+            "speed_down": "-",
             # quit teleop
             "quit": "q",
         }
@@ -115,3 +122,7 @@ class LeKiwiClientConfig(RobotConfig):
 
     polling_timeout_ms: int = 15
     connect_timeout_s: int = 5
+    keyboard_invert_strafe: bool = False
+    arm_only: bool = False
+    observation_timeout_s: float = 0.5
+    command_timeout_s: float = 0.3

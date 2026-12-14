@@ -16,7 +16,13 @@
 
 import json
 import logging
+import math
+import time
+from collections.abc import Callable
+from copy import deepcopy
+from dataclasses import dataclass
 from functools import cached_property
+from threading import Lock
 from typing import TYPE_CHECKING
 
 import cv2
@@ -25,7 +31,7 @@ import numpy as np
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
-from lerobot.utils.errors import DeviceNotConnectedError
+from lerobot.utils.errors import ActionDispatchCancelled, DeviceNotConnectedError
 from lerobot.utils.import_utils import _zmq_available, require_package
 
 if TYPE_CHECKING or _zmq_available:
@@ -35,6 +41,20 @@ else:
 
 from ..robot import Robot
 from .config_lekiwi import LeKiwiClientConfig
+from .freshness import command_packet, source_time, unpack_command
+from .timing import action_timing, require_verified_clock, validate_observation_timing, validate_source_progress
+
+
+ARM_KEYS = ("arm_shoulder_pan.pos", "arm_shoulder_lift.pos", "arm_elbow_flex.pos",
+            "arm_wrist_flex.pos", "arm_wrist_roll.pos", "arm_gripper.pos")
+BASE_KEYS = ("x.vel", "y.vel", "theta.vel")
+
+
+@dataclass(frozen=True)
+class _ObservationSnapshot:
+    sampled_at: float
+    observation: RobotObservation
+    timing: dict | None
 
 
 class LeKiwiClient(Robot):
@@ -48,6 +68,16 @@ class LeKiwiClient(Robot):
         self.config = config
         self.id = config.id
         self.robot_type = config.type
+        for name in ("arm_only", "keyboard_invert_strafe"):
+            if not isinstance(getattr(config, name), bool):
+                raise ValueError(f"{name} must be a boolean")
+        self._base_action_provider: Callable[[], dict[str, float]] | None = None
+        self._stop_requested: Callable[[], bool] | None = None
+        self._retire_before: float | None = None
+        for name in ("observation_timeout_s", "command_timeout_s"):
+            timeout = getattr(config, name)
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError(f"{name} must be finite and positive")
 
         depth_cameras = [name for name, cfg in config.cameras.items() if getattr(cfg, "use_depth", False)]
         if depth_cameras:
@@ -69,9 +99,8 @@ class LeKiwiClient(Robot):
         self.zmq_cmd_socket: zmq.Socket | None = None
         self.zmq_observation_socket: zmq.Socket | None = None
 
-        self.last_frames: dict[str, np.ndarray] = {}
-
-        self.last_remote_state: RobotObservation = {}
+        self._observation: _ObservationSnapshot | None = None
+        self._observation_lock = Lock()
 
         # Define three speed levels and a current index
         self.speed_levels = [
@@ -80,26 +109,14 @@ class LeKiwiClient(Robot):
             {"xy": 0.3, "theta": 90},  # fast
         ]
         self.speed_index = 0  # Start at slow
+        self._speed_up_held = self._speed_down_held = False
 
         self._is_connected = False
         self.logs: dict[str, float] = {}
 
     @cached_property
     def _state_ft(self) -> dict[str, type]:
-        return dict.fromkeys(
-            (
-                "arm_shoulder_pan.pos",
-                "arm_shoulder_lift.pos",
-                "arm_elbow_flex.pos",
-                "arm_wrist_flex.pos",
-                "arm_wrist_roll.pos",
-                "arm_gripper.pos",
-                "x.vel",
-                "y.vel",
-                "theta.vel",
-            ),
-            float,
-        )
+        return dict.fromkeys(ARM_KEYS if self.config.arm_only else ARM_KEYS + BASE_KEYS, float)
 
     @cached_property
     def _state_order(self) -> tuple[str, ...]:
@@ -126,29 +143,42 @@ class LeKiwiClient(Robot):
         # Calibration lives on the host; the client has nothing to calibrate.
         return True
 
+    @property
+    def last_observation_at(self) -> float:
+        """Oldest source start in the last complete packet, including queue/encoding age."""
+        snapshot = self._observation
+        return snapshot.sampled_at if snapshot is not None else float("-inf")
+
     @check_if_already_connected
     def connect(self) -> None:
         """Establishes ZMQ sockets with the remote mobile robot"""
 
         zmq = self._zmq
         self.zmq_context = zmq.Context()
-        self.zmq_cmd_socket = self.zmq_context.socket(zmq.PUSH)
-        zmq_cmd_locator = f"tcp://{self.remote_ip}:{self.port_zmq_cmd}"
-        self.zmq_cmd_socket.connect(zmq_cmd_locator)
-        self.zmq_cmd_socket.setsockopt(zmq.CONFLATE, 1)
-
-        self.zmq_observation_socket = self.zmq_context.socket(zmq.PULL)
-        zmq_observations_locator = f"tcp://{self.remote_ip}:{self.port_zmq_observations}"
-        self.zmq_observation_socket.connect(zmq_observations_locator)
-        # CONFLATE does not support multipart messages; a small receive queue plus
-        # the existing drain-to-latest loop keeps newest-only semantics.
-        self.zmq_observation_socket.setsockopt(zmq.RCVHWM, 2)
-
-        poller = zmq.Poller()
-        poller.register(self.zmq_observation_socket, zmq.POLLIN)
-        socks = dict(poller.poll(self.connect_timeout_s * 1000))
-        if self.zmq_observation_socket not in socks or socks[self.zmq_observation_socket] != zmq.POLLIN:
-            raise DeviceNotConnectedError("Timeout waiting for LeKiwi Host to connect expired.")
+        self._observation = None
+        try:
+            self.zmq_cmd_socket = self.zmq_context.socket(zmq.PUSH)
+            self.zmq_cmd_socket.setsockopt(zmq.LINGER, 0)
+            self.zmq_cmd_socket.setsockopt(zmq.CONFLATE, 1)
+            self.zmq_cmd_socket.setsockopt(zmq.IMMEDIATE, 1)
+            self.zmq_cmd_socket.connect(f"tcp://{self.remote_ip}:{self.port_zmq_cmd}")
+            self.zmq_observation_socket = self.zmq_context.socket(zmq.PULL)
+            self.zmq_observation_socket.setsockopt(zmq.LINGER, 0)
+            # CONFLATE cannot handle multipart; drain a small receive queue to its newest packet.
+            self.zmq_observation_socket.setsockopt(zmq.RCVHWM, 2)
+            self.zmq_observation_socket.connect(f"tcp://{self.remote_ip}:{self.port_zmq_observations}")
+            deadline = time.monotonic() + self.connect_timeout_s
+            while time.monotonic() < deadline:
+                try:
+                    self._get_data()
+                except DeviceNotConnectedError:
+                    continue
+                break
+            else:
+                raise DeviceNotConnectedError("Timed out waiting for a complete, fresh LeKiwi observation")
+        except BaseException:
+            self._close_transport()
+            raise
 
         self._is_connected = True
 
@@ -164,18 +194,14 @@ class LeKiwiClient(Robot):
         poller = zmq.Poller()
         poller.register(self.zmq_observation_socket, zmq.POLLIN)
 
-        try:
-            socks = dict(poller.poll(self.polling_timeout_ms))
-        except zmq.ZMQError as e:
-            logging.error(f"ZMQ polling error: {e}")
-            return None
+        socks = dict(poller.poll(self.polling_timeout_ms))
 
         if self.zmq_observation_socket not in socks:
             logging.info("No new data available within timeout.")
             return None
 
         last_msg = None
-        while True:
+        for _ in range(16):
             try:
                 msg = self.zmq_observation_socket.recv_multipart(zmq.NOBLOCK)
                 last_msg = msg
@@ -187,16 +213,27 @@ class LeKiwiClient(Robot):
 
         return last_msg
 
-    def _parse_observation(self, frames: list[bytes]) -> RobotObservation | None:
+    def _parse_observation(self, frames: list[bytes]) -> tuple[RobotObservation, list[str]] | None:
         """Parses a multipart observation: JSON header + one raw JPEG frame per camera."""
         try:
+            if not frames:
+                raise ValueError("Empty observation")
             header = json.loads(frames[0])
+            if not isinstance(header, dict):
+                raise ValueError("Observation header must be an object")
             cam_names = header.pop("_cams")
+            if (not isinstance(cam_names, list)
+                    or any(not isinstance(name, str) or not name for name in cam_names)
+                    or len(set(cam_names)) != len(cam_names)
+                    or len(frames) != len(cam_names) + 1):
+                raise ValueError("Invalid camera list or multipart frame count")
             observation: RobotObservation = header
             for cam_name, jpeg in zip(cam_names, frames[1:], strict=True):
+                if cam_name in header or cam_name in {"_cams", OBS_STATE}:
+                    raise ValueError(f"Reserved LeKiwi camera name: {cam_name}")
                 observation[cam_name] = jpeg
-            return observation
-        except (json.JSONDecodeError, KeyError, ValueError) as e:
+            return observation, cam_names
+        except (KeyError, ValueError, TypeError) as e:
             logging.error(f"Error decoding observation: {e}")
             return None
 
@@ -214,57 +251,70 @@ class LeKiwiClient(Robot):
     ) -> tuple[dict[str, np.ndarray], RobotObservation]:
         """Extracts frames, and state from the parsed observation."""
 
-        flat_state = {key: observation.get(key, 0.0) for key in self._state_order}
+        flat_state = {}
+        for key in ARM_KEYS + BASE_KEYS:
+            value = observation[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"Invalid feedback: {key}")
+            flat_state[key] = float(value)
+        if not 0 <= flat_state["arm_gripper.pos"] <= 100:
+            raise ValueError("Gripper feedback must be in [0,100]")
 
         state_vec = np.array([flat_state[key] for key in self._state_order], dtype=np.float32)
 
-        obs_dict: RobotObservation = {**flat_state, OBS_STATE: state_vec}
+        obs_dict: RobotObservation = {**{key: flat_state[key] for key in self._state_order}, OBS_STATE: state_vec}
 
         # Decode images
         current_frames: dict[str, np.ndarray] = {}
-        for cam_name, jpeg in observation.items():
-            if cam_name not in self._cameras_ft:
-                continue
-            frame = self._decode_image(jpeg)
-            if frame is not None:
-                current_frames[cam_name] = frame
+        for cam_name in self._cameras_ft:
+            if cam_name not in observation:
+                raise ValueError(f"Missing configured camera: {cam_name}")
+            frame = self._decode_image(observation[cam_name])
+            if frame is None or frame.shape != self._cameras_ft[cam_name]:
+                raise ValueError(f"Invalid configured camera image shape: {cam_name}")
+            current_frames[cam_name] = frame
 
         return current_frames, obs_dict
 
-    def _get_data(self) -> tuple[dict[str, np.ndarray], RobotObservation]:
-        """
-        Polls the video socket for the latest observation data.
+    def _get_data(self) -> _ObservationSnapshot:
+        """Poll for a complete packet, falling back to the last snapshot while it is fresh."""
+        with self._observation_lock:
+            latest_frames = self._poll_and_get_latest_message()
+            packet = self._parse_observation(latest_frames) if latest_frames is not None else None
+            if packet is not None:
+                observation, camera_names = packet
+                try:
+                    timeout = self.config.observation_timeout_s
+                    sampled_at = source_time(observation, timeout)
+                    new_frames, new_state = self._remote_state_from_obs(observation)
+                    meta = observation["_lekiwi"]
+                    timing = None
+                    if "timing" in meta:
+                        timing = meta["timing"]
+                        validate_observation_timing(timing, camera_names, sampled_at, time.monotonic())
+                        prior = self._observation
+                        if prior is not None and sampled_at > prior.sampled_at and prior.timing is not None:
+                            validate_source_progress(timing, prior.timing)
+                    ready_at = time.monotonic()
+                    source_time(observation, timeout, ready_at)
+                    if timing is not None:
+                        timing = timing | {"client_ready_at_s": ready_at}
+                except Exception as error:
+                    logging.error(f"Error processing observation data: {error}")
+                else:
+                    if sampled_at > self.last_observation_at:
+                        self._observation = _ObservationSnapshot(sampled_at, new_state | new_frames, timing)
 
-        Attempts to retrieve and decode the latest message within a short timeout.
-        If successful, updates and returns the new frames, speed, and arm state.
-        If no new data arrives or decoding fails, returns the last known values.
-        """
-
-        # 1. Get the latest message's frames from the socket
-        latest_frames = self._poll_and_get_latest_message()
-
-        # 2. If no message, return cached data
-        if latest_frames is None:
-            return self.last_frames, self.last_remote_state
-
-        # 3. Parse the multipart message
-        observation = self._parse_observation(latest_frames)
-
-        # 4. If JSON parsing failed, return cached data
-        if observation is None:
-            return self.last_frames, self.last_remote_state
-
-        # 5. Process the valid observation data
-        try:
-            new_frames, new_state = self._remote_state_from_obs(observation)
-        except Exception as e:
-            logging.error(f"Error processing observation data, serving last observation: {e}")
-            return self.last_frames, self.last_remote_state
-
-        self.last_frames = new_frames
-        self.last_remote_state = new_state
-
-        return new_frames, new_state
+            snapshot = self._observation
+            if snapshot is None:
+                raise DeviceNotConnectedError("LeKiwi observation timeout: no complete initial observation")
+            age = time.monotonic() - snapshot.sampled_at
+            if not math.isfinite(age) or age > self.config.observation_timeout_s:
+                raise DeviceNotConnectedError(
+                    f"LeKiwi observation timeout: last complete observation is {age:.3f}s old "
+                    f"(limit {self.config.observation_timeout_s:.3f}s)"
+                )
+            return snapshot
 
     @check_if_not_connected
     def get_observation(self) -> RobotObservation:
@@ -274,23 +324,28 @@ class LeKiwiClient(Robot):
         and a camera frame. Receives over ZMQ, translate to body-frame vel
         """
 
-        frames, obs_dict = self._get_data()
+        return deepcopy(self._get_data().observation)
 
-        # Loop over each configured camera
-        for cam_name, frame in frames.items():
-            if frame is None:
-                logging.warning("Frame is None")
-                frame = np.zeros((640, 480, 3), dtype=np.uint8)
-            obs_dict[cam_name] = frame
-
-        return obs_dict
+    @check_if_not_connected
+    def get_observation_with_timing(self) -> tuple[RobotObservation, dict]:
+        """Return a complete observation and its source metadata in the same software clock domain."""
+        require_verified_clock()
+        snapshot = self._get_data()
+        if snapshot.timing is None:
+            raise DeviceNotConnectedError("LeKiwi observation lacks source timing metadata")
+        if set(snapshot.timing["cameras"]) != set(self._cameras_ft):
+            raise DeviceNotConnectedError("LeKiwi observation timing requires a matching camera configuration")
+        return deepcopy(snapshot.observation), deepcopy(snapshot.timing)
 
     def _from_keyboard_to_base_action(self, pressed_keys: np.ndarray):
-        # Speed control
-        if self.teleop_keys["speed_up"] in pressed_keys:
-            self.speed_index = min(self.speed_index + 1, 2)
-        if self.teleop_keys["speed_down"] in pressed_keys:
+        up_key = self.teleop_keys["speed_up"]
+        up = up_key in pressed_keys or (up_key == "+" and "=" in pressed_keys)
+        down = self.teleop_keys["speed_down"] in pressed_keys
+        if up and not self._speed_up_held:
+            self.speed_index = min(self.speed_index + 1, len(self.speed_levels) - 1)
+        if down and not self._speed_down_held:
             self.speed_index = max(self.speed_index - 1, 0)
+        self._speed_up_held, self._speed_down_held = up, down
         speed_setting = self.speed_levels[self.speed_index]
         xy_speed = speed_setting["xy"]  # e.g. 0.1, 0.25, or 0.4
         theta_speed = speed_setting["theta"]  # e.g. 30, 60, or 90
@@ -313,15 +368,46 @@ class LeKiwiClient(Robot):
             theta_cmd -= theta_speed
         return {
             "x.vel": x_cmd,
-            "y.vel": y_cmd,
+            "y.vel": -y_cmd if self.config.keyboard_invert_strafe else y_cmd,
             "theta.vel": theta_cmd,
         }
 
     def configure(self) -> None:
         pass
 
+    def set_base_action_provider(
+        self,
+        provider: Callable[[], dict[str, float]] | None,
+        *,
+        stop_requested: Callable[[], bool] | None = None,
+    ) -> None:
+        """Inject keyboard input and a final dispatch guard for an arm-only rollout.
+
+        Clearing both before teardown allows configured homing with zero base input.
+        """
+        if provider is not None and (not self.config.arm_only or not callable(provider)):
+            raise ValueError("A callable base provider requires an arm_only client")
+        if stop_requested is not None and (not self.config.arm_only or not callable(stop_requested)):
+            raise ValueError("A callable stop guard requires an arm_only client")
+        self._base_action_provider = provider
+        self._stop_requested = stop_requested
+
     @check_if_not_connected
-    def send_action(self, action: RobotAction) -> RobotAction:
+    def stop_base(self) -> None:
+        """Send zero wheel velocities without authorizing another arm target."""
+        if self.zmq_cmd_socket is None:
+            raise DeviceNotConnectedError(f"{self} command socket is not initialized")
+        # Keep the source stop time even if the socket would block or a
+        # newer motion envelope replaces this one in a conflating queue.
+        self._retire_before = time.monotonic()
+        packet = command_packet(
+            dict.fromkeys(BASE_KEYS, 0.0), self._retire_before, max_age=self.config.command_timeout_s,
+            retire_before=self._retire_before,
+        )
+        self.zmq_cmd_socket.send_string(json.dumps(packet, allow_nan=False), flags=self._zmq.NOBLOCK)
+
+    @check_if_not_connected
+    def send_action(self, action: RobotAction, *, sampled_at: float | None = None) -> RobotAction:
         """Command lekiwi to move to a target joint configuration. Translates to motor space + sends over ZMQ
 
         Args:
@@ -333,28 +419,85 @@ class LeKiwiClient(Robot):
             np.ndarray: the action sent to the motors, potentially clipped.
         """
 
+        sent_action, _ = self._send_action(action, sampled_at)
+        return sent_action
+
+    @check_if_not_connected
+    def send_action_with_timing(
+        self, action: RobotAction, *, sampled_at: float | None = None
+    ) -> tuple[RobotAction, dict]:
+        """Return an action and the local socket submission interval after a successful send."""
+        require_verified_clock()
+        return self._send_action(action, sampled_at)
+
+    def _send_action(self, action: RobotAction, sampled_at: float | None) -> tuple[RobotAction, dict]:
+        sampled_at = time.monotonic() if sampled_at is None else sampled_at
+
         # Action values may be torch tensors (e.g. replayed from a dataset) or numpy
         # scalars; json.dumps only serializes Python primitives, so coerce each value to a
         # plain float before sending.
+        if self.config.arm_only and set(action) != set(ARM_KEYS):
+            raise ValueError("Arm-only policy actions require exactly six arm positions; base is keyboard-controlled")
+        if any(isinstance(value, bool) for value in action.values()):
+            raise ValueError("Action values must be finite numbers")
         action = {key: float(value) for key, value in action.items()}
+        if not all(math.isfinite(value) for value in action.values()):
+            raise ValueError("Action values must be finite numbers")
+        physical_action = action
+        if self.config.arm_only:
+            if not 0 <= action["arm_gripper.pos"] <= 100:
+                raise ValueError("Gripper target must be in [0,100]")
+            base = dict.fromkeys(BASE_KEYS, 0.0)
+            if self._base_action_provider is not None:
+                base = self._base_action_provider()
+                if not isinstance(base, dict) or set(base) != set(BASE_KEYS):
+                    raise ValueError("Keyboard base provider must return exactly three velocity keys")
+                if any(isinstance(value, bool) for value in base.values()):
+                    raise ValueError("Keyboard base velocities must be finite numbers")
+                base = {key: float(value) for key, value in base.items()}
+                if not all(math.isfinite(value) for value in base.values()):
+                    raise ValueError("Keyboard base velocities must be finite numbers")
+            physical_action = action | base
         if self.zmq_cmd_socket is None:
             raise DeviceNotConnectedError(f"{self} command socket is not initialized")
-        self.zmq_cmd_socket.send_string(json.dumps(action))  # action is in motor space
+        if self._stop_requested is not None and self._stop_requested():
+            raise ActionDispatchCancelled
+        feedback_deadline = self.last_observation_at + self.config.observation_timeout_s
+        now = time.monotonic()
+        if not now < feedback_deadline:
+            raise DeviceNotConnectedError("LeKiwi cannot dispatch motion with stale feedback")
+        packet = command_packet(
+            physical_action, sampled_at, max_age=self.config.command_timeout_s, expires_at=feedback_deadline,
+            retire_before=self._retire_before,
+        )
+        unpack_command(packet, self.config.command_timeout_s, now)
+        body = json.dumps(packet, allow_nan=False)
+        # Keyboard input can request stop while the command is being prepared.
+        if self._stop_requested is not None and self._stop_requested():
+            raise ActionDispatchCancelled
+        submit_start = time.monotonic()
+        self.zmq_cmd_socket.send_string(body, flags=self._zmq.NOBLOCK)  # action is in motor space
+        submit_end = time.monotonic()
 
         # TODO(Steven): Remove the np conversion when it is possible to record a non-numpy array value
         actions = np.array([action.get(k, 0.0) for k in self._state_order], dtype=np.float32)
 
         action_sent = {key: actions[i] for i, key in enumerate(self._state_order)}
         action_sent[ACTION] = actions
-        return action_sent
+        return action_sent, action_timing(sampled_at, submit_start, submit_end)
 
     @check_if_not_connected
     def disconnect(self) -> None:
         """Cleans ZMQ comms"""
+        self._close_transport()
 
-        if self.zmq_observation_socket is None or self.zmq_cmd_socket is None or self.zmq_context is None:
-            raise DeviceNotConnectedError(f"{self} ZMQ sockets are not initialized")
-        self.zmq_observation_socket.close()
-        self.zmq_cmd_socket.close()
-        self.zmq_context.term()
+    def _close_transport(self) -> None:
+        """Also valid after partial connection; queued commands cannot delay cleanup."""
+        for socket in (self.zmq_observation_socket, self.zmq_cmd_socket):
+            if socket is not None:
+                socket.close(linger=0)
+        if self.zmq_context is not None:
+            self.zmq_context.term()
+        self.zmq_observation_socket = self.zmq_cmd_socket = self.zmq_context = None
         self._is_connected = False
+        self._observation = None

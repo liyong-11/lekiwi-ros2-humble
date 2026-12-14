@@ -1,91 +1,69 @@
-"""Pure teleoperation leader process (runs in the lekiwi_act / Python 3.12 environment).
-
-Reads the SO-101 leader arm joint angles via LeRobot's SO101Leader and publishes them
-over ZMQ PUSH to a local port consumed by teleop_ros_bridge.py (Python 3.10 + rclpy).
-
-This process deliberately does NOT import rclpy, because the leader arm reading
-(lerobot) and ROS (rclpy) live in incompatible Python environments (3.12 vs 3.10).
-ZMQ is the neutral bridge between the two.
-
-Usage:
-    source ~/miniconda3/etc/profile.d/conda.sh && conda activate lekiwi_act
-    python teleop_leader.py --config /path/to/runtime.json
-"""
+"""Read, map and timestamp SO-101 targets for the local ROS relay."""
 
 import argparse
 import json
+import signal
 import time
-from pathlib import Path
+from contextlib import ExitStack
 
-import zmq
+from arm_mapping import ArmMapping, finite_float
+from hardware_tools import load_config, make_leader
+from leader_setup import connected_leader
+
+
+def _interrupt(*_):
+    raise KeyboardInterrupt
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, help="Path to runtime.json")
-    parser.add_argument("--port", type=int, default=5590, help="ZMQ PUSH port (must match teleop_ros_bridge.py)")
-    parser.add_argument("--rate", type=float, default=30.0, help="Publish rate in Hz")
+    parser.add_argument("--port", type=int, default=5590, help="Local ZMQ port")
+    parser.add_argument("--rate", type=float, help="Publish rate in Hz, defaults to control_hz")
     args = parser.parse_args()
 
-    cfg = json.loads(Path(args.config).read_text())
+    cfg = load_config(args.config)
+    mapping = ArmMapping.from_config(cfg)
+    rate = finite_float(args.rate if args.rate is not None else cfg.get("control_hz", 60))
+    timeout = finite_float(cfg.get("command_timeout_s", 0.3))
+    if rate <= 0 or timeout <= 0:
+        parser.error("control rate and command_timeout_s must be positive")
 
-    # Import LeRobot lazily so this module can be read by the ROS env without pulling lerobot.
-    from lerobot.teleoperators.so_leader import SO101Leader, SO101LeaderConfig
+    import zmq
 
-    leader = SO101Leader(
-        SO101LeaderConfig(
-            port=cfg["leader_port"],
-            id=cfg["leader_id"],
-            use_degrees=True,
-        )
-    )
-    # connect(calibrate=False): we already have a calibration file; do not re-home the arm.
-    leader.connect(calibrate=False)
-    if not leader.is_calibrated:
-        leader.disconnect()
-        raise SystemExit("Leader calibration missing or mismatched. Calibrate the SO-101 leader first.")
-
-    # NOTE: the leader is a passive teleoperation arm; disable torque so the human moves it freely.
-    # SOLeader.configure() already disables torque and sets position mode.
-
-    ctx = zmq.Context()
-    sock = ctx.socket(zmq.PUSH)
-    sock.setsockopt(zmq.LINGER, 0)
-    # CONFLATE keeps only the latest message: teleoperation only needs the newest angle.
-    # This prevents the PUSH send queue from ever filling up and raising zmq.Again.
-    sock.setsockopt(zmq.CONFLATE, 1)
-    sock.setsockopt(zmq.SNDHWM, 1)
-    sock.bind(f"tcp://127.0.0.1:{args.port}")
-
-    period = 1.0 / args.rate
-    print(f"Leader reader ready on port {args.port}; reading {cfg['leader_port']} (id={cfg['leader_id']}). "
-          f"Press Ctrl+C to stop.", flush=True)
-
+    leader = make_leader(cfg)
+    period = 1.0 / rate
     try:
-        while True:
-            t0 = time.perf_counter()
-            try:
-                action = leader.get_action()  # {"shoulder_pan.pos": ..., "gripper.pos": ...} in degrees
-            except Exception as e:
-                print(f"Read error: {e}", flush=True)
-                time.sleep(0.05)
-                continue
-            # action keys look like "shoulder_pan.pos"; send degrees + gripper (0..100) as-is.
-            msg = json.dumps(action).encode("utf-8")
-            try:
-                sock.send(msg)
-            except zmq.Again:
-                # CONFLATE means this should not happen; ignore and retry next cycle.
-                pass
-            dt = time.perf_counter() - t0
-            if dt < period:
-                time.sleep(period - dt)
+        with ExitStack() as stack:
+            previous = signal.signal(signal.SIGTERM, _interrupt)
+            stack.callback(signal.signal, signal.SIGTERM, previous)
+            ctx = zmq.Context()
+            stack.callback(ctx.term)
+            sock = ctx.socket(zmq.PUSH)
+            stack.callback(sock.close, linger=0)
+            sock.setsockopt(zmq.CONFLATE, 1)
+            sock.setsockopt(zmq.SNDHWM, 1)
+            sock.bind(f"tcp://127.0.0.1:{args.port}")
+            stack.enter_context(connected_leader(leader, cfg))
+            print(f"Leader reader ready on port {args.port}; Ctrl+C stops sampling.", flush=True)
+
+            while True:
+                read_started = time.monotonic()
+                source_time_ns = time.time_ns()
+                try:
+                    action = mapping.map_action(leader.get_action())
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+                    print(f"Leader sample unavailable: {error}", flush=True)
+                else:
+                    if time.monotonic() - read_started <= timeout:
+                        packet = {"source_time_ns": source_time_ns, "action": action}
+                        try:
+                            sock.send_string(json.dumps(packet, allow_nan=False), flags=zmq.NOBLOCK)
+                        except zmq.Again:
+                            pass
+                time.sleep(max(0.0, period - (time.monotonic() - read_started)))
     except KeyboardInterrupt:
         print("Stopping leader reader.", flush=True)
-    finally:
-        sock.close()
-        ctx.term()
-        leader.disconnect()
 
 
 if __name__ == "__main__":
