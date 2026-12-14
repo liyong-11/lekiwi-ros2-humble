@@ -15,14 +15,15 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import TwistStamped
 from sensor_msgs.msg import Image, JointState
 from std_msgs.msg import Float64
 from std_srvs.srv import SetBool
 import zmq
 
 from lekiwi_ros2_bridge.bridge_node import BridgeNode
-from lekiwi_ros2_bridge.core import POSITION_KEYS
+from lekiwi_ros2_bridge.core import POSITION_KEYS, ZERO_BASE
+from lekiwi_ros2_bridge.freshness import stamp, unpack_command
 
 
 def free_port():
@@ -52,12 +53,15 @@ def test_ros_commands_images_timeout_and_estop():
         try:
             while not stop.is_set():
                 while command.poll(0):
-                    action = command.recv_json()
+                    try:
+                        action, _ = unpack_command(command.recv_json(), 0.3)
+                    except ValueError:
+                        continue
                     received.put(action)
                     state.update(action)
                 try:
                     obs.send_multipart(
-                        [json.dumps(state | {"_cams": ["front", "wrist"]}).encode(), jpeg, jpeg], zmq.NOBLOCK
+                        [json.dumps(state | {"_cams": ["front", "wrist"], "_lekiwi": stamp()}).encode(), jpeg, jpeg], zmq.NOBLOCK
                     )
                 except zmq.Again:
                     pass
@@ -95,8 +99,13 @@ def test_ros_commands_images_timeout_and_estop():
     probe.create_subscription(Image, "/camera/front/image_raw", images.append, qos_profile_sensor_data)
     probe.create_subscription(JointState, "/joint_states", joints.append, 10)
     probe.create_subscription(Float64, "/lekiwi/gripper/state", gripper.append, 10)
-    twist_pub = probe.create_publisher(Twist, "/cmd_vel", 10)
+    twist_pub = probe.create_publisher(TwistStamped, "/cmd_vel_stamped", 10)
     arm_pub = probe.create_publisher(JointState, "/arm/joint_commands", 10)
+    grip_pub = probe.create_publisher(JointState, "/lekiwi/gripper/command_stamped", 10)
+
+    def publish_stamped(publisher, message):
+        message.header.stamp.sec, message.header.stamp.nanosec = divmod(time.time_ns(), 1_000_000_000)
+        publisher.publish(message)
 
     def until(predicate, timeout=4.0):
         deadline = time.monotonic() + timeout
@@ -119,19 +128,26 @@ def test_ros_commands_images_timeout_and_estop():
         assert images[-1].data[0] > 200 and images[-1].data[2] < 30
         assert joints[-1].position[0] == pytest.approx(math.radians(10.0))
         assert len(joints[-1].name) == 5 and gripper[-1].data == 60.0
-        twist = Twist()
-        twist.linear.x = 0.12
-        twist.angular.z = math.pi / 2
-        twist_pub.publish(twist)
+        until(lambda: all(pub.get_subscription_count() for pub in (twist_pub, arm_pub, grip_pub)))
+        twist = TwistStamped()
+        twist.header.frame_id = "base_link"
+        twist.twist.linear.x = 0.12
+        twist.twist.angular.z = math.pi / 2
+        publish_stamped(twist_pub, twist)
         actions = []
         until(lambda: actions.extend(latest()) or any(a["x.vel"] == 0.12 for a in actions))
         assert next(a for a in actions if a["x.vel"] == 0.12)["theta.vel"] == pytest.approx(90.0)
         targets = JointState()
         targets.name = ["shoulder_pan"]
         targets.position = [math.pi / 2]
-        arm_pub.publish(targets)
+        publish_stamped(arm_pub, targets)
         until(lambda: joints[-1].position[0] == pytest.approx(math.pi / 2))
-        until(lambda: bridge.controller.action(time.monotonic())["x.vel"] == 0.0)
+        grip = JointState()
+        grip.name, grip.position = ["gripper"], [75.0]
+        publish_stamped(grip_pub, grip)
+        until(lambda: gripper[-1].data == 75.0)
+        stopped = []
+        until(lambda: stopped.extend(latest()) or ZERO_BASE in stopped)
         client = probe.create_client(SetBool, "/lekiwi/estop")
         assert client.wait_for_service(2.0)
         req = SetBool.Request()
@@ -139,9 +155,9 @@ def test_ros_commands_images_timeout_and_estop():
         future = client.call_async(req)
         until(future.done)
         assert future.result().success
-        twist_pub.publish(twist)
+        publish_stamped(twist_pub, twist)
         until(lambda: bridge.controller.stopped)
-        assert bridge.controller.action(time.monotonic())["x.vel"] == 0.0
+        assert bridge.controller.action(time.monotonic()) in (None, ZERO_BASE)
         # A retired recording process may finish encoding after ROS has regained control.
         # Its exit must not cancel the new ROS command.
         from unittest.mock import patch

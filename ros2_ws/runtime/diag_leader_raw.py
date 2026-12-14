@@ -10,32 +10,37 @@ Usage:
 """
 
 import time
-from lerobot.teleoperators.so_leader import SO101Leader, SO101LeaderConfig
 
-PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5C93151033-if00"
-ID = "so101_leader1"
+from contextlib import ExitStack
 
-leader = SO101Leader(
-    SO101LeaderConfig(
-        port=PORT,
-        id=ID,
-        use_degrees=True,
-    )
-)
-leader.connect(calibrate=False)
-print("Connected to leader. Reading RAW Present_Position (normalize=False).")
-print("Move the arm joints by hand, LARGE and CONTINUOUSLY, during the read.")
-print()
+from hardware_tools import connected_bus, load_config, make_leader, preview_tool, tool_parser
 
-try:
-    for i in range(12):
+def main():
+    parser = tool_parser(__doc__)
+    args = parser.parse_args()
+    cfg = load_config(args.config)
+    if preview_tool(args, cfg, 'leader'):
+        return
+    with ExitStack() as stack:
+        leader = make_leader(cfg)
+        stack.enter_context(connected_bus(leader, handshake=False))
+
+        print("Connected to leader. Reading RAW Present_Position (normalize=False).")
+        print("Move the arm joints by hand, LARGE and CONTINUOUSLY, during the read.")
+        print()
+
         try:
-            raw = leader.bus.sync_read("Present_Position", normalize=False)
-            print(f"[{i:02d}] {raw}")
-        except Exception as e:
-            print(f"[{i:02d}] Read error: {e}")
-        time.sleep(0.3)
-finally:
-    leader.disconnect()
-    print()
-    print("Done.")
+            for i in range(12):
+                try:
+                    raw = leader.bus.sync_read("Present_Position", normalize=False)
+                    print(f"[{i:02d}] {raw}")
+                except Exception as e:
+                    print(f"[{i:02d}] Read error: {e}")
+                time.sleep(0.3)
+        finally:
+            print()
+            print("Done.")
+
+
+if __name__ == "__main__":
+    main()

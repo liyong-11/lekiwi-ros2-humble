@@ -1,69 +1,43 @@
 #!/usr/bin/env python3
-"""测量主臂和真机当前角度，用于计算软偏移对齐。
+"""测量主臂和真机相同姿势时的零位偏移。"""
 
-用法：
-    1. 把【主臂】和【真机】摆成"相同的物理姿势"（目视对齐）
-    2. 运行本脚本，它会读出两边的角度并算出差值
-    3. 把差值填进 teleop_direct.py 的 OFFSET_MAP
+from contextlib import ExitStack
 
-    conda activate lekiwi_act
-    python measure_alignment.py
-"""
+from arm_mapping import LEADER_JOINTS, finite_float, wrap180
+from hardware_tools import connected_bus, load_config, make_leader, make_robot, preview_tool, tool_parser
+from leader_setup import connected_leader, enable_passive_feedback
 
-from lerobot.teleoperators.so_leader import SO101Leader, SO101LeaderConfig
-from lerobot.robots.lekiwi import LeKiwi, LeKiwiConfig
 
-robot = LeKiwi(LeKiwiConfig(
-    port='/dev/serial/by-id/usb-1a86_USB_Single_Serial_5C93151033-if00',
-    id='lekiwi', use_degrees=True, use_base=False,
-))
-robot.connect(calibrate=False)
+def measure_alignment(cfg):
+    with ExitStack() as stack:
+        leader = stack.enter_context(connected_leader(make_leader(cfg), cfg))
+        robot = stack.enter_context(connected_bus(make_robot(cfg)))
+        if not robot.is_calibrated:
+            raise ValueError("真机标定缺失或不匹配。")
+        stack.callback(enable_passive_feedback(robot.bus, robot.arm_motors))
+        input("请支撑两台机械臂，摆成相同姿势后按回车读取角度...")
+        leader_action = leader.get_action()
+        robot_present = robot.bus.sync_read("Present_Position", robot.arm_motors)
 
-leader = SO101Leader(SO101LeaderConfig(
-    port='/dev/serial/by-id/usb-1a86_USB_Single_Serial_5C94082806-if00',
-    id='so101_leader1', use_degrees=True,
-))
-leader.connect(calibrate=False)
+        offsets = {}
+        print(f"{'关节':<16} {'主臂':>10} {'真机':>10} {'偏移':>10}")
+        for joint in LEADER_JOINTS:
+            leader_value = finite_float(leader_action[f"{joint}.pos"])
+            robot_value = finite_float(robot_present[f"arm_{joint}"])
+            offset = robot_value - leader_value
+            if joint == "wrist_roll":
+                offset = wrap180(offset)
+            offsets[joint] = round(offset, 2)
+            print(f"{joint:<16} {leader_value:>10.1f} {robot_value:>10.1f} {offset:>10.2f}")
+        return offsets
 
-# 低增益 + 开扭矩让主臂能读位置（P=0 让主臂松，方便摆姿势）
-for n in ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper']:
-    leader.bus.write('P_Coefficient', n, 0, normalize=False)
-    leader.bus.write('I_Coefficient', n, 0, normalize=False)
-    leader.bus.write('D_Coefficient', n, 0, normalize=False)
-leader.enable_torque()
 
-# 关节对应关系（主臂 -> 真机）
-JOINT_PAIRS = [
-    ("shoulder_pan", "arm_shoulder_pan"),
-    ("shoulder_lift", "arm_shoulder_lift"),
-    ("elbow_flex", "arm_elbow_flex"),
-    ("wrist_flex", "arm_wrist_flex"),
-    ("wrist_roll", "arm_wrist_roll"),
-    ("gripper", "arm_gripper"),
-]
+def main():
+    args = tool_parser(__doc__).parse_args()
+    cfg = load_config(args.config)
+    if not preview_tool(args, cfg, "leader", "robot"):
+        measure_alignment(cfg)
 
-print("=== 请确认主臂和真机已摆成相同姿势 ===")
-input("摆好后按回车读取角度...")
 
-leader_action = leader.get_action()
-robot_present = robot.bus.sync_read("Present_Position", robot.arm_motors)
-
-print()
-print(f"{'关节':<16} {'主臂(度)':>10} {'真机(度)':>10} {'偏移=真机-主臂':>16}")
-print("-" * 60)
-offsets = {}
-for lname, rname in JOINT_PAIRS:
-    lval = leader_action[f"{lname}.pos"]
-    rval = robot_present[rname]
-    offset = rval - lval
-    offsets[lname] = offset
-    print(f"{lname:<16} {lval:>10.1f} {rval:>10.1f} {offset:>16.1f}")
-
-print()
-print("=== 可直接填入 OFFSET_MAP 的偏移值 ===")
-for lname in JOINT_PAIRS:
-    print(f'    "{lname[0] if False else lname}": {offsets[lname]:.1f},')
-
-robot.disconnect()
-leader.disconnect()
-print("完成。")
+if __name__ == "__main__":
+    main()

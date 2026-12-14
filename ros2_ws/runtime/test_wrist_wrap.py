@@ -14,12 +14,10 @@
     python test_wrist_wrap.py
 """
 
-import json
 import math
 import time
-from pathlib import Path
 
-from lerobot.robots.lekiwi import LeKiwi, LeKiwiConfig
+from hardware_tools import connected_robot, load_config, make_robot, preview_tool, tool_parser
 
 JOINT = "arm_wrist_roll"
 STEP = 2.0          # 每步转动的度数
@@ -35,17 +33,16 @@ def wrap180(a):
 
 
 def main():
-    cfg_path = Path(__file__).resolve().parent.parent / "config" / "runtime.json"
-    cfg = json.loads(cfg_path.read_text())
+    args = tool_parser(__doc__).parse_args()
+    cfg = load_config(args.config)
+    if preview_tool(args, cfg, "robot"):
+        return
+    robot = make_robot(cfg)
+    with connected_robot(robot):
+        _run_test(robot)
 
-    robot = LeKiwi(LeKiwiConfig(
-        port=cfg["robot_port"],
-        id=cfg["robot_id"],
-        use_degrees=True,
-        use_base=False,
-    ))
-    robot.connect(calibrate=False)
 
+def _run_test(robot):
     def present():
         return float(robot.bus.sync_read("Present_Position", [JOINT])[JOINT])
 
@@ -71,73 +68,65 @@ def main():
             time.sleep(0.02)
         return "timeout", p, time.perf_counter() - t0
 
-    try:
-        p0 = present()
-        side = 1 if p0 >= 0 else -1      # 读数为正就从 +180 跨到 -180，否则反过来
-        seam = 180 if side > 0 else -180
-        start = side * START
+    p0 = present()
+    side = 1 if p0 >= 0 else -1      # 读数为正就从 +180 跨到 -180，否则反过来
+    seam = 180 if side > 0 else -180
+    start = side * START
 
-        print("=" * 60)
-        print(f"真机手腕滚转当前读数 {p0:.1f}°，接缝在 {seam}° 那一侧")
-        print(f"测试会先挪到 {start:.1f}°，再每步 {STEP:.0f}° 跨过接缝，最后到 {wrap180(start + side * STEP * 10):.1f}°")
-        print("请让手和异物离开真机手腕和夹爪。真机其他关节不动。")
-        print("=" * 60)
-        input(">>> 按回车开始（此时关掉窗口或 Ctrl+C，真机不会动）...")
+    print("=" * 60)
+    print(f"真机手腕滚转当前读数 {p0:.1f}°，接缝在 {seam}° 那一侧")
+    print(f"测试会先挪到 {start:.1f}°，再每步 {STEP:.0f}° 跨过接缝，最后到 {wrap180(start + side * STEP * 10):.1f}°")
+    print("请让手和异物离开真机手腕和夹爪。真机其他关节不动。")
+    print("=" * 60)
+    input(">>> 按回车开始（此时关掉窗口或 Ctrl+C，真机不会动）...")
 
-        turned = 0.0
-        prev = p0
-        status = "ok"
-        end = p0
+    turned = 0.0
+    prev = p0
+    status = "ok"
+    end = p0
 
-        def run(targets, direction):
-            """依次走向 targets，记录每一步。到位返回 True，否则 False。"""
-            nonlocal turned, prev, status, end
-            for tgt in targets:
-                st, p, dt = move_to(tgt, direction)
-                print(f"  目标 {tgt:7.1f}°  →  读数 {p:7.1f}°   {st}  ({dt * 1000:.0f} ms)", flush=True)
-                if st != "ok":
-                    status = st
-                    return False
-                turned += wrap180(p - prev)
-                prev = p
-                end = p
-            return True
+    def run(targets, direction):
+        """依次走向 targets，记录每一步。到位返回 True，否则 False。"""
+        nonlocal turned, prev, status, end
+        for tgt in targets:
+            st, p, dt = move_to(tgt, direction)
+            print(f"  目标 {tgt:7.1f}°  →  读数 {p:7.1f}°   {st}  ({dt * 1000:.0f} ms)", flush=True)
+            if st != "ok":
+                status = st
+                return False
+            turned += wrap180(p - prev)
+            prev = p
+            end = p
+        return True
 
-        # 1) 先在同一侧挪到起点（不跨接缝）
-        print(f"\n第 1 步：挪到起点 {start:.1f}°")
-        dist = wrap180(start - p0)
-        n = max(1, math.ceil(abs(dist) / STEP))
-        approach = [wrap180(p0 + dist * (i + 1) / n) for i in range(n)]
-        if run(approach, 1 if dist > 0 else -1):
-            # 2) 每步 2° 跨过接缝
-            print(f"\n第 2 步：跨接缝（接缝在 {seam}°）")
-            crossing = [wrap180(start + side * STEP * k) for k in range(1, 11)]
-            run(crossing, side)
+    # 1) 先在同一侧挪到起点（不跨接缝）
+    print(f"\n第 1 步：挪到起点 {start:.1f}°")
+    dist = wrap180(start - p0)
+    n = max(1, math.ceil(abs(dist) / STEP))
+    approach = [wrap180(p0 + dist * (i + 1) / n) for i in range(n)]
+    if run(approach, 1 if dist > 0 else -1):
+        # 2) 每步 2° 跨过接缝
+        print(f"\n第 2 步：跨接缝（接缝在 {seam}°）")
+        crossing = [wrap180(start + side * STEP * k) for k in range(1, 11)]
+        run(crossing, side)
 
-        # 3) 收尾：正常结束停在最后位置；出错则退回最后一次到位的位置
-        if status != "ok":
-            send_goal(prev)
-            time.sleep(0.6)
-        send_goal(present())
+    # 3) 收尾：正常结束停在最后位置；出错则退回最后一次到位的位置
+    if status != "ok":
+        send_goal(prev)
+        time.sleep(0.6)
+    send_goal(present())
 
-        print()
-        print("=" * 60)
-        print("结果")
-        print("=" * 60)
-        print(f"  从 {p0:.1f}° 出发，手腕实际转了 {turned:+.1f}°，最后在 {present():.1f}°")
-        if status == "ok":
-            print("  ✅ 真机跨接缝走的是短路：可以按整圈方式跟随（teleop_direct.py --wrap-joints wrist_roll）")
-        elif status == "wrong_way":
-            print("  ❌ 真机跨接缝时绕了远路：不能用整圈跟随，只能重装真机手腕舵机盘")
-        else:
-            print("  ⚠️ 真机在半路停住不动：请把上面的输出贴回来")
-    finally:
-        try:
-            robot.disconnect()
-        except Exception:
-            pass
-        print("完成。")
-
+    print()
+    print("=" * 60)
+    print("结果")
+    print("=" * 60)
+    print(f"  从 {p0:.1f}° 出发，手腕实际转了 {turned:+.1f}°，最后在 {present():.1f}°")
+    if status == "ok":
+        print("  ✅ 真机跨接缝走的是短路：可以按整圈方式跟随")
+    elif status == "wrong_way":
+        print("  ❌ 真机跨接缝时绕了远路：不能用整圈跟随，只能重装真机手腕舵机盘")
+    else:
+        print("  ⚠️ 真机在半路停住不动：请把上面的输出贴回来")
 
 if __name__ == "__main__":
     main()

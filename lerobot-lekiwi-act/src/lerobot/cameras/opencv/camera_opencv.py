@@ -115,6 +115,7 @@ class OpenCVCamera(Camera):
         self.frame_lock: Lock = Lock()
         self.latest_frame: NDArray[Any] | None = None
         self.latest_timestamp: float | None = None
+        self.latest_retrieve_interval: tuple[float, float] | None = None
         self.new_frame_event: Event = Event()
 
         self.rotation: int | None = get_cv2_rotation(config.rotation)
@@ -368,16 +369,21 @@ class OpenCVCamera(Camera):
 
         return found_cameras_info
 
-    def _read_from_hardware(self) -> NDArray[Any]:
-        if self.videocapture is None:
+    def _read_from_hardware(self) -> tuple[NDArray[Any], tuple[float, float]]:
+        capture = self.videocapture
+        if capture is None:
             raise DeviceNotConnectedError(f"{self} videocapture is not initialized")
 
-        ret, frame = self.videocapture.read()
+        if not capture.grab():
+            raise RuntimeError(f"{self} grab failed.")
+        retrieve_start = time.monotonic()
+        ret, frame = capture.retrieve()
+        retrieve_end = time.monotonic()
 
         if not ret:
             raise RuntimeError(f"{self} read failed (status={ret}).")
 
-        return frame
+        return frame, (retrieve_start, retrieve_end)
 
     @check_if_not_connected
     def read(self, color_mode: ColorMode | None = None) -> NDArray[Any]:
@@ -475,14 +481,17 @@ class OpenCVCamera(Camera):
         failure_count = 0
         while not stop_event.is_set():
             try:
-                raw_frame = self._read_from_hardware()
+                raw_frame, retrieve_interval = self._read_from_hardware()
                 processed_frame = self._postprocess_image(raw_frame)
-                capture_time = time.perf_counter()
+                capture_time = time.monotonic()
 
                 with self.frame_lock:
+                    if stop_event.is_set():
+                        break
                     self.latest_frame = processed_frame
                     self.latest_timestamp = capture_time
-                self.new_frame_event.set()
+                    self.latest_retrieve_interval = retrieve_interval
+                    self.new_frame_event.set()
                 failure_count = 0
 
             except DeviceNotConnectedError:
@@ -520,6 +529,7 @@ class OpenCVCamera(Camera):
         with self.frame_lock:
             self.latest_frame = None
             self.latest_timestamp = None
+            self.latest_retrieve_interval = None
             self.new_frame_event.clear()
 
     def _cleanup_resources(self) -> None:
@@ -601,23 +611,47 @@ class OpenCVCamera(Camera):
             RuntimeError: If the camera is connected but has not captured any frames yet.
         """
 
+        frame, _ = self.read_latest_with_timestamp(max_age_ms)
+        return frame
+
+    def read_latest_with_timestamp(self, max_age_ms: float = 500) -> tuple[NDArray[Any], float]:
+        """Return an atomically matched image and local postprocessing completion time."""
+        frame, timestamp, _ = self._latest_snapshot(max_age_ms, timed=False)
+        return frame, timestamp
+
+    def read_latest_with_timing(self, max_age_ms: float = 500) -> tuple[NDArray[Any], dict[str, float]]:
+        """Return an image with the matching OpenCV retrieve call interval in monotonic seconds.
+
+        The interval measures software retrieval after grab, independent of sensor exposure time.
+        """
+        frame, _, interval = self._latest_snapshot(max_age_ms, timed=True)
+        assert interval is not None
+        return frame, {"retrieve_start_s": interval[0], "retrieve_end_s": interval[1]}
+
+    def _latest_snapshot(
+        self, max_age_ms: float, *, timed: bool
+    ) -> tuple[NDArray[Any], float, tuple[float, float] | None]:
         if self.thread is None or not self.thread.is_alive():
             raise RuntimeError(f"{self} read thread is not running.")
 
         with self.frame_lock:
             frame = self.latest_frame
             timestamp = self.latest_timestamp
+            interval = self.latest_retrieve_interval
 
         if frame is None or timestamp is None:
             raise RuntimeError(f"{self} has not captured any frames yet.")
 
-        age_ms = (time.perf_counter() - timestamp) * 1e3
+        if timed and interval is None:
+            raise RuntimeError(f"{self} latest frame lacks retrieval timing.")
+        oldest = interval[0] if timed and interval is not None else timestamp
+        age_ms = (time.monotonic() - oldest) * 1e3
         if age_ms > max_age_ms:
             raise TimeoutError(
                 f"{self} latest frame is too old: {age_ms:.1f} ms (max allowed: {max_age_ms} ms)."
             )
 
-        return frame
+        return frame, timestamp, interval
 
     def disconnect(self) -> None:
         """

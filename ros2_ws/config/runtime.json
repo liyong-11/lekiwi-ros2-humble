@@ -19,5 +19,26 @@
   "dataset_root": "/home/liyong/Projects/lekiwi-ros2-humble/data/lekiwi_person1",
   "policy_path": "",
   "policy_device": "cuda",
-  "policy_duration_s": 60
+  "policy_duration_s": 60,
+  "control_hz": 60,
+  "observation_hz": 30,
+  "observation_timeout_s": 0.5,
+  "command_timeout_s": 0.3,
+  "teleop_offset_path": "../runtime/align_offset.json",
+  "teleop_gripper_map_path": "../runtime/gripper_map.json",
+  "teleop_scale_path": null,
+  "leader_zero_gain": true,
+  "arm_velocity_joints": [
+    "arm_wrist_roll"
+  ],
+  "arm_velocity_kp": 5.0,
+  "arm_velocity_max_deg_s": 80.0,
+  "resume_recording": false,
+  "policy_return_to_initial_position": true,
+  "train_steps": 100000,
+  "train_batch_size": 8,
+  "train_device": "cuda",
+  "training_output_root": "/home/liyong/Projects/lekiwi-ros2-humble/outputs",
+  "train_job_name": "lekiwi_act",
+  "task_python": "/home/liyong/miniconda3/envs/lekiwi_act/bin/python"
 }

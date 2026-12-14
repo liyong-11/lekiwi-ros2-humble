@@ -1,119 +1,54 @@
 # LeKiwi ROS2 Humble 封装
 
-位置：`/home/xiao/Lekiwi/ros2_ws`。原始源码保留在 `/home/xiao/Lekiwi/lerobot-lekiwi-act`，本工作空间新增 ROS2 接口、Python3.12 任务入口和启动脚本，不改 ACT 算法。
+完整配置、标定、两种遥操入口、数据采集、ACT训练与推理命令见 [仓库README](../README.md)。
 
-## 两个环境如何运行
+ROS2节点在Python3.10环境；硬件/LeRobot任务在独立Python3.12+环境。桥接层不导入LeRobot，不直接打开串口。
 
-| 环境 | 路径 | 用途 |
-|---|---|---|
-| ROS2 / Python3.10 | `/home/xiao/Lekiwi/.venvs/ros2` | ROS2 节点、消息、图像和控制仲裁 |
-| LeRobot / Python3.12 | `/home/xiao/Lekiwi/.venvs/lekiwi` | 官方主控、SO101 采集、ACT 训练和推理 |
-
-ROS2 环境保留系统 numpy/OpenCV/rclpy 的二进制兼容性，只额外安装 pyzmq。LeRobot 使用独立 PyTorch/CUDA 依赖，不替换系统 Python，不修改现有 Conda 环境。
-
-运行链路：ROS2 节点连接官方主控 `5555/5556`；录制客户端走 `5565/5566`；ACT 客户端走 `5575/5576`。桥接层复制观测，使 ROS2 与当前 LeRobot 任务同时获得图像；控制来源一次只选一个。使用这套封装时不要再直接运行连接 `5555/5556` 的旧 examples 脚本，否则会绕过仲裁并争抢主控观测。
-
-## 先运行模拟模式
-
-```bash
-bash /home/xiao/Lekiwi/ros2_ws/scripts/start.sh
-```
-
-不加参数默认 mock。它只启动合成图像/状态主控，使用独立的 `5655/5656` 端口，不导入舵机驱动。任务启动服务默认禁用。
-
-另一个终端：
-
-```bash
-source /opt/ros/humble/setup.bash
-source /home/xiao/Lekiwi/ros2_ws/install/setup.bash
-ros2 topic list
-ros2 topic echo /joint_states
-ros2 topic echo /lekiwi/status
-```
-
-测试底盘指令（模拟模式下不会产生真实动作）：
-
-```bash
-ros2 topic pub --rate 10 /cmd_vel geometry_msgs/msg/Twist \
-  '{linear: {x: 0.1, y: 0.0}, angular: {z: 0.0}}'
-```
-
-停止发布后约 0.3 秒底盘目标归零。节点启动/主控重连时不会自动恢复旧指令。
-
-## 接真实硬件
-
-编辑 `config/runtime.json`：实际车体/主臂串口、摄像头路径和旋转方向、与标定时相同的 ID、数据目录、任务描述、模型目录。当前这些设备路径只是占位配置。先通过官方 `lerobot-setup-motors` 和 `lerobot-calibrate` 完成电机 ID 设置与机械标定；环境是 `.venvs/lekiwi`。主臂用 `so101_leader`，车体用 `lekiwi`。
-
-```bash
-bash /home/xiao/Lekiwi/ros2_ws/scripts/start.sh real
-```
-
-这条命令会连接真实硬件。主控运行时长默认一小时，指令看门狗保留官方 0.5 秒超时。夹爪保持原始 0～100 标定值；机械臂旋转关节统一使用角度配置，ROS2 侧转换为弧度。`max_relative_target_degrees` 默认 10 度，限制每次机械臂目标与当前位置的差值，不代替按实际安装设置关节范围。
-
-## ROS2 接口
-
-| 接口 | 类型 / 单位 |
+| 通道 | 命令/观测端口 |
 |---|---|
-| `/cmd_vel` | `geometry_msgs/Twist`，x/y 为 m/s，z 为 rad/s |
-| `/arm/joint_commands` | `sensor_msgs/JointState`，指定 name/position，五个旋转关节使用 rad；不是轨迹执行 action |
-| `/joint_states` | 五个旋转关节状态，rad；不把归一化夹爪伪装为旋转关节 |
-| `/lekiwi/gripper/command`、`/lekiwi/gripper/state` | `std_msgs/Float64`，范围 0～100，与官方标定一致 |
-| `/camera/front/image_raw`、`/camera/wrist/image_raw` | `sensor_msgs/Image`，rgb8，传感器 QoS |
-| `/lekiwi/base_velocity` | `geometry_msgs/TwistStamped`，轮速换算的底盘速度，不是定位或里程计 |
-| `/lekiwi/status` | JSON 字符串，连接状态、控制模式、急停、任务 PID/退出码和日志路径 |
-| `/lekiwi/use_ros`、`use_record`、`use_policy` | `std_srvs/Trigger`，切换控制来源并清空旧指令；后两者仅切换来源，不自动启动任务 |
-| `/lekiwi/start_recording`、`stop_recording` | `std_srvs/Trigger`，启动/停止受管理的采集进程 |
-| `/lekiwi/start_policy`、`stop_policy` | `std_srvs/Trigger`，启动/停止受管理的 ACT 部署进程 |
-| `/lekiwi/estop` | `std_srvs/SetBool`，true 锁定停止，false 释放并回到 ROS 模式，等待新指令 |
+| host | 5555 / 5556 |
+| record | 5565 / 5566 |
+| policy | 5575 / 5576 |
+| mock | 5655 / 5656 |
+| ROS主臂转发 | 5590 |
 
-关节名称依次为 `shoulder_pan`、`shoulder_lift`、`elbow_flex`、`wrist_flex`、`wrist_roll`。名字和目标数量必须对应，可只更新其中几个。默认底盘合成平移速度上限 0.3m/s，旋转速度上限 90°/s。
+控制来源一次只选一个。记录和模型为机械臂六维；实体底盘由独立键盘命令控制，当前use_base=false。项目主臂转发和LeRobot内部协议保留生产时间与有效期，接收排队旧包不延长机械臂命令寿命。ROS控制默认要求源时间戳，无header的旧Twist/Float64命令默认不接收；需要临时兼容时，显式开启 `allow_legacy_unstamped_commands`，此时只能检查接收时间，不能识别上游排队旧消息的源年龄。
 
-急停：
+| 命令话题 | 类型 | 约束 |
+|---|---|---|
+| `/cmd_vel_stamped` | `geometry_msgs/msg/TwistStamped` | stamp为生产时间；frame_id为空或base_link；m/s、rad/s |
+| `/arm/joint_commands` | `sensor_msgs/msg/JointState` | stamp为生产时间；臂关节为rad，gripper为0～100 |
+| `/lekiwi/gripper/command_stamped` | `sensor_msgs/msg/JointState` | stamp为生产时间；name严格为[gripper]，position只有一个0～100值 |
+| `/cmd_vel`、`/lekiwi/gripper/command` | `Twist`、`Float64` | 默认关闭，仅显式兼容模式接收 |
 
-```bash
-ros2 service call /lekiwi/estop std_srvs/srv/SetBool '{data: true}'
+缺失、零值、过期或未来时间戳不会改写当前目标；切换控制源/解除急停前产生的命令不能重新生效。ROS发布者使用与真机一致的系统时钟；本项目真实硬件路径不使用仿真时间。每次生成新的控制目标时设置header.stamp，不能在转发排队旧命令时把时间改成当前时间。
+
+例如在rclpy节点中发布底盘目标：
+
+```python
+from geometry_msgs.msg import TwistStamped
+publisher = node.create_publisher(TwistStamped, "/cmd_vel_stamped", 1)
+message = TwistStamped()
+message.header.stamp = node.get_clock().now().to_msg()
+message.header.frame_id = "base_link"
+message.twist.linear.x = 0.1
+publisher.publish(message)
 ```
 
-急停锁定后会拒绝控制指令并请求停止受管理任务。释放急停不会自动恢复运动。服务只在桥接层生效；主控进程失联时由官方看门狗停止底盘。没有发布虚构的 `/odom`、地图、TF 或相机内参；这份封装不包含导航或 MoveIt。
-
-## 采集与 ACT
-
-配置好主臂、标定、有效任务描述和一个未使用的数据目录后：
+若必须兼容旧的无header发布者，可在明确知道其局限后启用：
 
 ```bash
-ros2 service call /lekiwi/start_recording std_srvs/srv/Trigger '{}'
-ros2 service call /lekiwi/stop_recording std_srvs/srv/Trigger '{}'
+ros2 param set /lekiwi_bridge allow_legacy_unstamped_commands true
+# 恢复要求源时间戳
+ros2 param set /lekiwi_bridge allow_legacy_unstamped_commands false
 ```
 
-采集进程使用 SO101 主臂控制机械臂、键盘控制底盘；需要本机可用的桌面键盘会话。通过纯 SSH 启动时，可能还需要按实际桌面会话配置 DISPLAY/XAUTHORITY。数据只保存到本地，不自动上传。中途停止会保存当前已经采集的部分 episode。停止请求立即切回 ROS/零速，后台进程可能还需时间编码和 finalize；等待状态显示任务退出，再开始新任务。
+观测和服务接口仍包括 /joint_states、/lekiwi/gripper/state、/camera/front/image_raw、/camera/wrist/image_raw、/lekiwi/base_velocity、/lekiwi/status、use_ros/record/policy、start/stop_recording、start/stop_policy、estop。完整源时间检查与数据集审计命令见[仓库README](../README.md#时间记录与配对检查)。
 
-训练无需占用机器人或 ROS2：
+旋转关节ROS位置为rad，夹爪独立接口为0～100。底盘反馈为轮速估计，不是定位或里程计。此封装不包含导航、MoveIt或相机内参标定。
 
-```bash
-bash /home/xiao/Lekiwi/ros2_ws/scripts/train_act.sh
-```
+`/joint_states` 与两路 Image 的header使用各自的软件读取/取帧完成时间（同机单调时间换算为系统时间）；旧host缺少完整源时间时回退为桥接接收时间。`/lekiwi/status` 的 `observation_stamp_source` 会标明 `software_acquisition_end` 或 `bridge_receive_time`。底盘速度没有独立源时间，`base_velocity_stamp_source` 为 `bridge_receive_time`；夹爪反馈Float64本身没有header。以上都不代表相机曝光或电机执行时间。
 
-脚本的默认数据路径应与 `runtime.json` 一致；如更换了路径，修改脚本或用命令行参数覆盖。默认 ACT 视觉骨干首次训练可能下载 ImageNet 权重。恢复示例：
+急停和租约到期会撤销旧目标；位置关节请求实测位置保持，手腕速度模式请求零速。急停服务仅作用于经ROS桥接的路径；直连teleop_direct必须在其终端停止。
 
-```bash
-source /home/xiao/Lekiwi/.venvs/lekiwi/bin/activate
-lerobot-train --config_path=/home/xiao/Lekiwi/outputs/lekiwi_act/checkpoints/last/pretrained_model/train_config.json --resume=true
-```
-
-把 `runtime.json` 中的 `policy_path` 填为实际 `pretrained_model` 目录，确认数据关节/图像与实机一致后：
-
-```bash
-ros2 service call /lekiwi/start_policy std_srvs/srv/Trigger '{}'
-ros2 service call /lekiwi/stop_policy std_srvs/srv/Trigger '{}'
-```
-
-任务服务返回“启动”表示子进程已创建；加载模型、设备连接和后续退出情况以 `/lekiwi/status` 及 `/home/xiao/Lekiwi/logs/tasks/` 的日志为准。不会同时启动采集和 ACT；待旧任务退出后再启动新任务。
-
-## 构建与验证
-
-```bash
-bash /home/xiao/Lekiwi/ros2_ws/scripts/build.sh
-bash /home/xiao/Lekiwi/ros2_ws/scripts/test.sh
-```
-
-测试使用独立 ROS_DOMAIN_ID=91 和临时端口，不连接真实设备。图像/状态时间戳是主控观测到达桥接节点的时间，官方协议不提供硬件采集时间；目前没有相机标定和传感器时间同步。
+旧 verification/result-summary.json 记录的是此前代码和另一台Linux机器的历史验证，不代表当前改动已做过真机测试。
